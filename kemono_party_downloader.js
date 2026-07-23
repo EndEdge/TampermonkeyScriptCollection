@@ -2,7 +2,7 @@
 // @name         kemono.party图片下载器
 // @name:en      kemono.party Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.1.0
+// @version      1.1.1
 // @description  Download kemono.party Images.
 // @description:en  Download kemono.party Images.
 // @author       endedge
@@ -14,7 +14,6 @@
 // @connect      file.pawchive.st
 // @connect      file.pawchive.pw
 // @grant        GM_xmlhttpRequest
-// @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
 // ==/UserScript==
 
 (function () {
@@ -158,6 +157,188 @@
         }
 
         return { valid: true, reason: "" };
+    }
+
+    function createCrc32Table() {
+        var table = new Uint32Array(256);
+        for (var index = 0; index < 256; index++) {
+            var value = index;
+            for (var bit = 0; bit < 8; bit++) {
+                value = value & 1
+                    ? 0xEDB88320 ^ (value >>> 1)
+                    : value >>> 1;
+            }
+            table[index] = value >>> 0;
+        }
+        return table;
+    }
+
+    var crc32Table = createCrc32Table();
+
+    async function crc32Blob(blob, onChunk) {
+        if (!blob || typeof blob.stream !== "function") {
+            throw new Error("当前浏览器不支持 Blob 流式读取");
+        }
+        var reader = blob.stream().getReader();
+        var crc = 0xFFFFFFFF;
+        try {
+            while (true) {
+                var chunk = await reader.read();
+                if (chunk.done) {
+                    break;
+                }
+                var bytes = chunk.value;
+                for (var index = 0; index < bytes.length; index++) {
+                    crc = crc32Table[(crc ^ bytes[index]) & 0xFF] ^ (crc >>> 8);
+                }
+                if (onChunk) {
+                    onChunk(bytes.length);
+                }
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function getDosDateTime(date) {
+        var year = Math.max(1980, date.getFullYear());
+        return {
+            date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate(),
+            time: (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2),
+        };
+    }
+
+    function createLocalZipHeader(record) {
+        var header = new Uint8Array(30 + record.nameBytes.length);
+        var view = new DataView(header.buffer);
+        view.setUint32(0, 0x04034B50, true);
+        view.setUint16(4, 20, true);
+        view.setUint16(6, 0x0800, true);
+        view.setUint16(8, 0, true);
+        view.setUint16(10, record.dosTime, true);
+        view.setUint16(12, record.dosDate, true);
+        view.setUint32(14, record.crc32, true);
+        view.setUint32(18, record.size, true);
+        view.setUint32(22, record.size, true);
+        view.setUint16(26, record.nameBytes.length, true);
+        view.setUint16(28, 0, true);
+        header.set(record.nameBytes, 30);
+        return header;
+    }
+
+    function createCentralZipHeader(record) {
+        var header = new Uint8Array(46 + record.nameBytes.length);
+        var view = new DataView(header.buffer);
+        view.setUint32(0, 0x02014B50, true);
+        view.setUint16(4, 0x0314, true);
+        view.setUint16(6, 20, true);
+        view.setUint16(8, 0x0800, true);
+        view.setUint16(10, 0, true);
+        view.setUint16(12, record.dosTime, true);
+        view.setUint16(14, record.dosDate, true);
+        view.setUint32(16, record.crc32, true);
+        view.setUint32(20, record.size, true);
+        view.setUint32(24, record.size, true);
+        view.setUint16(28, record.nameBytes.length, true);
+        view.setUint16(30, 0, true);
+        view.setUint16(32, 0, true);
+        view.setUint16(34, 0, true);
+        view.setUint16(36, 0, true);
+        view.setUint32(38, 0, true);
+        view.setUint32(42, record.localOffset, true);
+        header.set(record.nameBytes, 46);
+        return header;
+    }
+
+    function createEndOfCentralDirectory(fileCount, centralSize, centralOffset) {
+        var footer = new Uint8Array(22);
+        var view = new DataView(footer.buffer);
+        view.setUint32(0, 0x06054B50, true);
+        view.setUint16(4, 0, true);
+        view.setUint16(6, 0, true);
+        view.setUint16(8, fileCount, true);
+        view.setUint16(10, fileCount, true);
+        view.setUint32(12, centralSize, true);
+        view.setUint32(16, centralOffset, true);
+        view.setUint16(20, 0, true);
+        return footer;
+    }
+
+    async function buildStoredZip(results, onProgress) {
+        var maximumUint16 = 0xFFFF;
+        var maximumUint32 = 0xFFFFFFFF;
+        if (results.length > maximumUint16) {
+            throw new Error("ZIP 文件数量超过 65535 个");
+        }
+
+        var encoder = new TextEncoder();
+        var totalInputBytes = results.reduce(function (total, result) {
+            return total + result.blob.size;
+        }, 0);
+        var processedBytes = 0;
+        var localOffset = 0;
+        var localParts = [];
+        var records = [];
+        var timestamp = getDosDateTime(new Date());
+
+        for (var index = 0; index < results.length; index++) {
+            var result = results[index];
+            if (result.blob.size > maximumUint32) {
+                throw new Error("单个文件超过经典 ZIP 的 4GB 限制");
+            }
+            var nameBytes = encoder.encode(result.item.fileName);
+            if (nameBytes.length > maximumUint16) {
+                throw new Error("ZIP 内文件名过长");
+            }
+
+            var crc32 = await crc32Blob(result.blob, function (chunkSize) {
+                processedBytes += chunkSize;
+                if (onProgress) {
+                    onProgress({
+                        completedFiles: index,
+                        fileCount: results.length,
+                        processedBytes: processedBytes,
+                        totalBytes: totalInputBytes,
+                    });
+                }
+            });
+            var record = {
+                nameBytes: nameBytes,
+                crc32: crc32,
+                size: result.blob.size,
+                dosTime: timestamp.time,
+                dosDate: timestamp.date,
+                localOffset: localOffset,
+            };
+            var localHeader = createLocalZipHeader(record);
+            localParts.push(localHeader, result.blob);
+            localOffset += localHeader.length + result.blob.size;
+            if (localOffset > maximumUint32) {
+                throw new Error("ZIP 总大小超过经典 ZIP 的 4GB 限制");
+            }
+            records.push(record);
+            if (onProgress) {
+                onProgress({
+                    completedFiles: index + 1,
+                    fileCount: results.length,
+                    processedBytes: processedBytes,
+                    totalBytes: totalInputBytes,
+                });
+            }
+        }
+
+        var centralParts = records.map(createCentralZipHeader);
+        var centralSize = centralParts.reduce(function (total, part) {
+            return total + part.length;
+        }, 0);
+        if (localOffset + centralSize + 22 > maximumUint32) {
+            throw new Error("ZIP 总大小超过经典 ZIP 的 4GB 限制");
+        }
+        var footer = createEndOfCentralDirectory(records.length, centralSize, localOffset);
+        return new Blob(localParts.concat(centralParts, [footer]), {
+            type: "application/zip",
+        });
     }
 
     function createDownloadTask(mode, hooks) {
@@ -320,6 +501,8 @@
     if (typeof module !== "undefined" && module.exports) {
         module.exports = {
             cancelTask: cancelTask,
+            buildStoredZip: buildStoredZip,
+            crc32Blob: crc32Blob,
             createDownloadTask: createDownloadTask,
             getExtension: getExtension,
             parseResponseHeaders: parseResponseHeaders,
@@ -513,17 +696,19 @@
             activeTask = task;
             var results = await runDownloadQueue(items, task, GM_xmlhttpRequest);
 
-            var taskZip = new JSZip();
-            results.forEach(function (result) {
-                taskZip.file(result.item.fileName, result.blob);
-            });
-            var zipBlob = await taskZip.generateAsync({
-                type: "blob",
-                compression: "STORE",
-                streamFiles: true,
-            }, function (zipMetadata) {
+            var lastZipPercent = -1;
+            setStatus("正在准备 ZIP：0/" + results.length + "（0%）", "working");
+            var zipBlob = await buildStoredZip(results, function (zipProgress) {
+                var percent = zipProgress.totalBytes === 0
+                    ? 100
+                    : Math.floor((zipProgress.processedBytes / zipProgress.totalBytes) * 100);
+                if (percent === lastZipPercent) {
+                    return;
+                }
+                lastZipPercent = percent;
                 setStatus(
-                    "正在生成 ZIP：" + Math.floor(zipMetadata.percent) + "%",
+                    "正在准备 ZIP：" + zipProgress.completedFiles + "/" +
+                    zipProgress.fileCount + "（" + percent + "%）",
                     "working"
                 );
             });

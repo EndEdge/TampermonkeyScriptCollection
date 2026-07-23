@@ -17,6 +17,51 @@ async function expectValidity(name, bytes, expected) {
     console.log("PASS " + name);
 }
 
+function readUint16(bytes, offset) {
+    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        .getUint16(offset, true);
+}
+
+function readUint32(bytes, offset) {
+    return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        .getUint32(offset, true);
+}
+
+function verifyStoredZip(bytes, expectedEntries) {
+    var decoder = new TextDecoder();
+    var offset = 0;
+    expectedEntries.forEach(function (entry) {
+        assert.equal(readUint32(bytes, offset), 0x04034B50);
+        assert.equal(readUint16(bytes, offset + 8), 0);
+        var storedSize = readUint32(bytes, offset + 18);
+        var nameLength = readUint16(bytes, offset + 26);
+        var name = decoder.decode(bytes.slice(offset + 30, offset + 30 + nameLength));
+        assert.equal(name, entry.name);
+        assert.equal(storedSize, entry.bytes.length);
+        var dataStart = offset + 30 + nameLength;
+        assert.deepEqual(
+            Array.from(bytes.slice(dataStart, dataStart + storedSize)),
+            entry.bytes
+        );
+        offset = dataStart + storedSize;
+    });
+
+    var centralOffset = offset;
+    expectedEntries.forEach(function (entry) {
+        assert.equal(readUint32(bytes, offset), 0x02014B50);
+        assert.equal(readUint16(bytes, offset + 10), 0);
+        var nameLength = readUint16(bytes, offset + 28);
+        var name = decoder.decode(bytes.slice(offset + 46, offset + 46 + nameLength));
+        assert.equal(name, entry.name);
+        offset += 46 + nameLength;
+    });
+
+    assert.equal(readUint32(bytes, offset), 0x06054B50);
+    assert.equal(readUint16(bytes, offset + 10), expectedEntries.length);
+    assert.equal(readUint32(bytes, offset + 16), centralOffset);
+    assert.equal(offset + 22, bytes.length);
+}
+
 async function main() {
     assert.equal(downloader.sanitizeFileName('a<b>:"c"/d\\e|f?g* '), "a_b___c__d_e_f_g_");
     assert.equal(
@@ -181,6 +226,34 @@ async function main() {
     assert.equal(zipTask.cancelled, true);
     assert.ok(abortedRequests >= 2);
     console.log("PASS ZIP failure aborts active requests");
+
+    var knownCrc = await downloader.crc32Blob(new Blob(["123456789"]));
+    assert.equal(knownCrc, 0xCBF43926);
+    console.log("PASS streaming CRC32");
+
+    var zipEntries = [
+        { name: "first.txt", bytes: [0x41, 0x42, 0x43] },
+        { name: "图片.bin", bytes: [0x00, 0xFF, 0x10, 0x20] },
+    ];
+    var zipProgressEvents = 0;
+    var storedZip = await downloader.buildStoredZip(
+        zipEntries.map(function (entry, index) {
+            return {
+                item: { index: index, fileName: entry.name },
+                blob: new Blob([Uint8Array.from(entry.bytes)]),
+            };
+        }),
+        function () {
+            zipProgressEvents++;
+        }
+    );
+    assert.equal(storedZip.type, "application/zip");
+    assert.ok(zipProgressEvents >= zipEntries.length);
+    verifyStoredZip(
+        new Uint8Array(await storedZip.arrayBuffer()),
+        zipEntries
+    );
+    console.log("PASS uncompressed STORE ZIP structure");
 }
 
 main().catch(function (error) {

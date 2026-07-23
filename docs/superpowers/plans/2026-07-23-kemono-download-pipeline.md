@@ -6,7 +6,7 @@
 
 **Architecture:** Keep the userscript as one deployable file, but separate pure helpers, request/retry logic, task orchestration, UI rendering, and DOM integration into named functions inside the existing IIFE. Each click creates one task object; a four-worker queue downloads validated Blobs, and ZIP generation starts only after every item succeeds.
 
-**Tech Stack:** Tampermonkey userscript APIs, `GM_xmlhttpRequest`, browser Blob/Object URL APIs, JSZip 3.10.1, Node.js syntax and synthetic-Blob verification.
+**Tech Stack:** Tampermonkey userscript APIs, `GM_xmlhttpRequest`, browser Blob/Stream/Object URL APIs, classic ZIP STORE format, Node.js syntax and synthetic-Blob verification.
 
 ## Global Constraints
 
@@ -15,7 +15,7 @@
 - Maximum request concurrency is 4.
 - Maximum attempts per image is 3.
 - ZIP mode is atomic: one exhausted image failure cancels the entire ZIP task.
-- Use `compression: "STORE"` and `streamFiles: true`.
+- Use classic ZIP `STORE` entries with streaming CRC32 and no compression.
 - Do not use TDD; implement first, then run focused verification.
 - Preserve SPA button reinjection and Pawchive dynamic page matching.
 
@@ -36,13 +36,7 @@
 
 - [ ] **Step 1: Update userscript metadata and constants**
 
-Update `@version` to `1.1.0`, replace JSZip 3.2.0 with:
-
-```js
-// @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
-```
-
-Remove unused `GM_getValue` and `GM_setValue` grants. Define:
+Update `@version` to `1.1.1`, remove the JSZip `@require`, and remove unused `GM_getValue` and `GM_setValue` grants. Define:
 
 ```js
 var maxDownloadAttempts = 3;
@@ -254,16 +248,15 @@ Always restore button state in `finally`.
 At click time, capture sanitized author/title and item filenames. After the queue resolves:
 
 ```js
-var taskZip = new JSZip();
-results.forEach(function (result) {
-    taskZip.file(result.item.fileName, result.blob);
-});
-var zipBlob = await taskZip.generateAsync({
-    type: "blob",
-    compression: "STORE",
-    streamFiles: true,
-}, function (metadata) {
-    setStatus("正在生成 ZIP：" + Math.floor(metadata.percent) + "%", "working");
+var zipBlob = await buildStoredZip(results, function (progress) {
+    var percent = Math.floor(
+        (progress.processedBytes / progress.totalBytes) * 100
+    );
+    setStatus(
+        "正在准备 ZIP：" + progress.completedFiles + "/" +
+        progress.fileCount + "（" + percent + "%）",
+        "working"
+    );
 });
 ```
 
@@ -322,6 +315,7 @@ Remove:
 - Dead commented button-injection code.
 - Unused Object URL creation.
 - The misspelled `callengthComputable` progress branch.
+- The JSZip dependency and generation path.
 
 - [ ] **Step 2: Check requirements line by line**
 
