@@ -2,16 +2,17 @@
 // @name         kemono.party图片下载器
 // @name:en      kemono.party Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.0.5
 // @description  Download kemono.party Images.
 // @description:en  Download kemono.party Images.
 // @author       endedge
 // @match        https://kemono.party/*
 // @match        https://kemono.su/*
 // @match        https://kemono.cr/*
-// @match        https://pawchive.st/*
+// @include      /^https:\/\/pawchive\.[a-z0-9-]+\/.*$/
 // @icon         https://kemono.party/favicon.ico
 // @connect      file.pawchive.st
+// @connect      file.pawchive.pw
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -22,6 +23,7 @@
     var dlList = [];
     var zip;
     var totalImage = -1;
+    var maxDownloadAttempts = 3;
     var addFile = (name, content) => zip.file(name, content);
 
     var checkbox = document.createElement('input');
@@ -83,17 +85,15 @@
         return false;
     }
 
-    if (!appendButtons()) {
-        var observer = new MutationObserver(function () {
-            if (appendButtons()) {
-                observer.disconnect();
-            }
-        });
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-        });
-    }
+    appendButtons();
+
+    var observer = new MutationObserver(function () {
+        appendButtons();
+    });
+    observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+    });
 
     //var p = document.getElementsByClassName("post__actions")[0];
     //p.appendChild(button);
@@ -140,6 +140,10 @@
                 if (response.response.size / 1024 < 0) {
                     console.error("[Downloader.js] Failed downloading file " + fileName);
                     count++;
+                    if (count >= maxDownloadAttempts) {
+                        console.error("[Downloader.js] Giving up " + fileName + " after " + count + " attempts");
+                        return;
+                    }
                     console.log("[Downloader.js] " + fileName + " retry count: " + count);
                     forceDownloadWithRetry(url, fileName, zipFlag, count);
                     return;
@@ -181,6 +185,10 @@
             onerror: function (e) {
                 console.error("[Downloader.js] Failed downloading file " + fileName);
                 count++;
+                if (count >= maxDownloadAttempts) {
+                    console.error("[Downloader.js] Giving up " + fileName + " after " + count + " attempts");
+                    return;
+                }
                 console.log("[Downloader.js] " + fileName + " retry count: " + count);
                 forceDownloadWithRetry(url, fileName, zipFlag, count);
             },
