@@ -54,6 +54,83 @@ async function main() {
     assert.equal(lengthMismatch.valid, false);
     assert.equal(lengthMismatch.reason, "Content-Length mismatch");
     console.log("PASS Content-Length mismatch");
+
+    var retryAttempts = 0;
+    var retryTask = downloader.createDownloadTask("individual");
+    var retryResult = await downloader.requestImage(
+        { index: 0, url: "https://example.invalid/retry.jpg", fileName: "retry.jpg" },
+        retryTask,
+        function (options) {
+            retryAttempts++;
+            var handle = { abort: function () {} };
+            setImmediate(function () {
+                if (retryAttempts < 3) {
+                    options.onload(response([0xFF, 0xD8, 0xFF, 0x00]));
+                } else {
+                    options.onload(response([0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD9]));
+                }
+            });
+            return handle;
+        }
+    );
+    assert.equal(retryAttempts, 3);
+    assert.equal(retryResult.blob.size, 6);
+    console.log("PASS retry succeeds on third attempt");
+
+    var activeRequests = 0;
+    var maximumActiveRequests = 0;
+    var queueItems = Array.from({ length: 12 }, function (_, index) {
+        return {
+            index: index,
+            url: "https://example.invalid/" + index + ".jpg",
+            fileName: index + ".jpg",
+        };
+    });
+    var queueTask = downloader.createDownloadTask("individual");
+    var queueResults = await downloader.runDownloadQueue(
+        queueItems,
+        queueTask,
+        function (options) {
+            activeRequests++;
+            maximumActiveRequests = Math.max(maximumActiveRequests, activeRequests);
+            var handle = { abort: function () {} };
+            setTimeout(function () {
+                activeRequests--;
+                options.onload(response([0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD9]));
+            }, 2);
+            return handle;
+        }
+    );
+    assert.equal(queueResults.length, 12);
+    assert.equal(maximumActiveRequests, 4);
+    console.log("PASS queue limits concurrency to four");
+
+    var abortedRequests = 0;
+    var zipTask = downloader.createDownloadTask("zip");
+    var zipItems = [
+        { index: 0, url: "https://example.invalid/bad.jpg", fileName: "bad.jpg" },
+        { index: 1, url: "https://example.invalid/slow-1.jpg", fileName: "slow-1.jpg" },
+        { index: 2, url: "https://example.invalid/slow-2.jpg", fileName: "slow-2.jpg" },
+    ];
+    await assert.rejects(
+        downloader.runDownloadQueue(zipItems, zipTask, function (options) {
+            var handle = {
+                abort: function () {
+                    abortedRequests++;
+                    options.onabort();
+                },
+            };
+            if (options.url.includes("bad.jpg")) {
+                setImmediate(function () {
+                    options.onload(response([0xFF, 0xD8, 0xFF, 0x00]));
+                });
+            }
+            return handle;
+        })
+    );
+    assert.equal(zipTask.cancelled, true);
+    assert.ok(abortedRequests >= 2);
+    console.log("PASS ZIP failure aborts active requests");
 }
 
 main().catch(function (error) {

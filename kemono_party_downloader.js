@@ -157,10 +157,164 @@
         return { valid: true, reason: "" };
     }
 
+    function createDownloadTask(mode, hooks) {
+        hooks = hooks || {};
+        return {
+            mode: mode,
+            cancelled: false,
+            activeRequests: new Set(),
+            completed: 0,
+            total: 0,
+            failure: null,
+            failures: [],
+            onProgress: hooks.onProgress || function () {},
+            onRetry: hooks.onRetry || function () {},
+        };
+    }
+
+    function cancelTask(task, failure) {
+        if (task.cancelled) {
+            return;
+        }
+        task.cancelled = true;
+        task.failure = failure;
+        task.activeRequests.forEach(function (request) {
+            if (request && typeof request.abort === "function") {
+                request.abort();
+            }
+        });
+        task.activeRequests.clear();
+    }
+
+    function requestOnce(item, task, requestFn) {
+        return new Promise(function (resolve, reject) {
+            if (task.cancelled) {
+                reject(new Error("task cancelled"));
+                return;
+            }
+
+            var requestHandle;
+            var settled = false;
+
+            function finish(callback, value) {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                if (requestHandle) {
+                    task.activeRequests.delete(requestHandle);
+                }
+                callback(value);
+            }
+
+            try {
+                requestHandle = requestFn({
+                    method: "GET",
+                    url: item.url,
+                    binary: true,
+                    responseType: "blob",
+                    onload: function (response) {
+                        finish(resolve, response);
+                    },
+                    onerror: function () {
+                        finish(reject, new Error("network error"));
+                    },
+                    ontimeout: function () {
+                        finish(reject, new Error("request timeout"));
+                    },
+                    onabort: function () {
+                        finish(reject, new Error("request aborted"));
+                    },
+                });
+                if (!settled && requestHandle) {
+                    task.activeRequests.add(requestHandle);
+                }
+            } catch (error) {
+                finish(reject, error);
+            }
+        });
+    }
+
+    async function requestImage(item, task, requestFn) {
+        var lastReason = "download failed";
+        for (var attempt = 1; attempt <= maxDownloadAttempts; attempt++) {
+            if (task.cancelled) {
+                throw new Error("task cancelled");
+            }
+            if (attempt > 1) {
+                task.onRetry(item, attempt, maxDownloadAttempts);
+            }
+            try {
+                var response = await requestOnce(item, task, requestFn);
+                var validation = await validateImageResponse(response);
+                if (validation.valid) {
+                    return { item: item, blob: response.response };
+                }
+                lastReason = validation.reason;
+            } catch (error) {
+                lastReason = error && error.message ? error.message : String(error);
+            }
+        }
+        var exhaustedError = new Error(lastReason);
+        exhaustedError.item = item;
+        throw exhaustedError;
+    }
+
+    async function runDownloadQueue(items, task, requestFn) {
+        var results = new Array(items.length);
+        var nextIndex = 0;
+        task.total = items.length;
+
+        async function worker() {
+            while (!task.cancelled) {
+                var itemIndex = nextIndex;
+                nextIndex++;
+                if (itemIndex >= items.length) {
+                    return;
+                }
+
+                var item = items[itemIndex];
+                try {
+                    results[itemIndex] = await requestImage(item, task, requestFn);
+                } catch (error) {
+                    var failure = {
+                        item: item,
+                        reason: error && error.message ? error.message : String(error),
+                    };
+                    if (task.mode === "zip") {
+                        cancelTask(task, failure);
+                        throw error;
+                    }
+                    task.failures.push(failure);
+                } finally {
+                    task.completed++;
+                    task.onProgress(task.completed, task.total);
+                }
+            }
+        }
+
+        var workerCount = Math.min(maxConcurrentDownloads, items.length);
+        var workers = Array.from({ length: workerCount }, function () {
+            return worker();
+        });
+        await Promise.all(workers);
+
+        if (task.cancelled && task.failure) {
+            var taskError = new Error(task.failure.reason);
+            taskError.item = task.failure.item;
+            throw taskError;
+        }
+        return results.filter(Boolean);
+    }
+
     if (typeof module !== "undefined" && module.exports) {
         module.exports = {
+            cancelTask: cancelTask,
+            createDownloadTask: createDownloadTask,
             getExtension: getExtension,
             parseResponseHeaders: parseResponseHeaders,
+            requestImage: requestImage,
+            runDownloadQueue: runDownloadQueue,
             sanitizeFileName: sanitizeFileName,
             validateImageResponse: validateImageResponse,
         };
