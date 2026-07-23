@@ -81,12 +81,14 @@ async function main() {
     console.log("PASS Content-Length mismatch");
 
     var retryAttempts = 0;
+    var requestTimeout;
     var retryTask = downloader.createDownloadTask("individual");
     var retryResult = await downloader.requestImage(
         { index: 0, url: "https://example.invalid/retry.jpg", fileName: "retry.jpg" },
         retryTask,
         function (options) {
             retryAttempts++;
+            requestTimeout = options.timeout;
             var handle = { abort: function () {} };
             setImmediate(function () {
                 if (retryAttempts < 3) {
@@ -99,6 +101,7 @@ async function main() {
         }
     );
     assert.equal(retryAttempts, 3);
+    assert.equal(requestTimeout, 120000);
     assert.equal(retryResult.blob.size, 6);
     console.log("PASS retry succeeds on third attempt");
 

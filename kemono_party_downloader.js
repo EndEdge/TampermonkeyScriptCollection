@@ -20,6 +20,7 @@
 (function () {
     var maxDownloadAttempts = 3;
     var maxConcurrentDownloads = 4;
+    var requestTimeoutMilliseconds = 120000;
     var invalidFileNameCharacters = /[<>:"/\\|?*\u0000-\u001F]/g;
     var activeTask = null;
 
@@ -217,6 +218,7 @@
                     url: item.url,
                     binary: true,
                     responseType: "blob",
+                    timeout: requestTimeoutMilliseconds,
                     onload: function (response) {
                         finish(resolve, response);
                     },
@@ -347,10 +349,11 @@
     status.className = "download_status";
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
+    status.style.display = "inline-block";
     status.style.marginLeft = "0.75rem";
     status.style.whiteSpace = "normal";
 
-    var modifiedPicName = document.createElement("modifiedNames");
+    var modifiedPicName = document.createElement("span");
     modifiedPicName.textContent = "Modified Names";
 
     var button = document.createElement("button");
@@ -488,7 +491,7 @@
         document.body.removeChild(tag);
         setTimeout(function () {
             URL.revokeObjectURL(objectUrl);
-        }, 0);
+        }, 1000);
     }
 
     async function runZipDownload() {
