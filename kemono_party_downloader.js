@@ -18,13 +18,10 @@
 // ==/UserScript==
 
 (function () {
-    var dlList = [];
-    var zip;
-    var totalImage = -1;
     var maxDownloadAttempts = 3;
     var maxConcurrentDownloads = 4;
     var invalidFileNameCharacters = /[<>:"/\\|?*\u0000-\u001F]/g;
-    var addFile = (name, content) => zip.file(name, content);
+    var activeTask = null;
 
     function sanitizeFileName(value) {
         var sanitized = String(value)
@@ -107,7 +104,12 @@
         }
 
         var blob = response && response.response;
-        if (!(blob instanceof Blob) || blob.size === 0) {
+        if (
+            !blob ||
+            typeof blob.size !== "number" ||
+            typeof blob.slice !== "function" ||
+            blob.size === 0
+        ) {
             return { valid: false, reason: "empty response" };
         }
 
@@ -167,8 +169,10 @@
             total: 0,
             failure: null,
             failures: [],
+            retainResults: hooks.retainResults !== false,
             onProgress: hooks.onProgress || function () {},
             onRetry: hooks.onRetry || function () {},
+            onResult: hooks.onResult || function () {},
         };
     }
 
@@ -275,7 +279,11 @@
 
                 var item = items[itemIndex];
                 try {
-                    results[itemIndex] = await requestImage(item, task, requestFn);
+                    var result = await requestImage(item, task, requestFn);
+                    await task.onResult(result);
+                    if (task.retainResults) {
+                        results[itemIndex] = result;
+                    }
                 } catch (error) {
                     var failure = {
                         item: item,
@@ -335,6 +343,13 @@
     var spanZip = document.createElement("span");
     spanZip.textContent = "Download ZIP";
 
+    var status = document.createElement("span");
+    status.className = "download_status";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    status.style.marginLeft = "0.75rem";
+    status.style.whiteSpace = "normal";
+
     var modifiedPicName = document.createElement("modifiedNames");
     modifiedPicName.textContent = "Modified Names";
 
@@ -343,21 +358,14 @@
     button.type = "button";
     button.appendChild(span);
 
-    button.onclick = function () {
-        var imgs = getImageLinks();
-        downloadImages(...imgs);
-    }
+    button.onclick = runIndividualDownloads;
 
     var buttonZip = document.createElement("button");
     buttonZip.classList.add("zip__download");
     buttonZip.type = "button";
     buttonZip.appendChild(spanZip);
 
-    buttonZip.onclick = function () {
-        zip = new JSZip();
-        var imgs = getImageLinks();
-        downloadImages_ZIP(...imgs);
-    }
+    buttonZip.onclick = runZipDownload;
 
     var buttonModifiedPicName = document.createElement("button");
     buttonModifiedPicName.classList.add("modified_name");
@@ -375,6 +383,7 @@
             p.appendChild(buttonModifiedPicName);
             p.appendChild(checkbox);
             p.appendChild(checkboxLabel);
+            p.appendChild(status);
             return true;
         }
         return false;
@@ -390,109 +399,189 @@
         subtree: true,
     });
 
-    //var p = document.getElementsByClassName("post__actions")[0];
-    //p.appendChild(button);
-    //p.appendChild(buttonZip);
-    //p.appendChild(checkbox);
-    //p.appendChild(checkboxLabel);
+    function setStatus(message, state) {
+        status.textContent = message;
+        status.dataset.state = state;
+        if (state === "error") {
+            status.style.color = "#d32f2f";
+        } else if (state === "success") {
+            status.style.color = "#2e7d32";
+        } else {
+            status.style.color = "";
+        }
+    }
 
-    function downloadImages(...urls) {
-        var name = document.getElementsByClassName("post__title")[0].getElementsByTagName("span")[0].textContent;
-        var index = 0;
-        urls.forEach(function (url) {
-            forceDownload(url, name + "_" + index + "." + url.split(".")[url.split(".").length - 1], false);
-            index++;
+    function setControlsDisabled(disabled) {
+        button.disabled = disabled;
+        buttonZip.disabled = disabled;
+        buttonModifiedPicName.disabled = disabled;
+    }
+
+    function getPageMetadata() {
+        var titleElement = document.querySelector(".post__title span");
+        var authorElement = document.getElementsByClassName("post__user-name")[0];
+        if (!titleElement || !authorElement) {
+            throw new Error("找不到帖子标题或作者信息");
+        }
+        return {
+            title: sanitizeFileName(titleElement.textContent),
+            author: sanitizeFileName(authorElement.textContent.replace(/\s+/g, "")),
+        };
+    }
+
+    function getImageEntries() {
+        var thumbnailList = getFileThumbs();
+        var entries = [];
+        for (var index = 0; index < thumbnailList.length; index++) {
+            if (index === 0 && !checkbox.checked) {
+                continue;
+            }
+            entries.push({
+                index: index,
+                url: thumbnailList[index].href,
+            });
+        }
+        return entries;
+    }
+
+    function createItems(entries, title) {
+        return entries.map(function (entry) {
+            return {
+                index: entry.index,
+                url: entry.url,
+                fileName: sanitizeFileName(title + "_" + entry.index + "." + getExtension(entry.url)),
+            };
         });
-        return undefined;
     }
 
-    function downloadImages_ZIP(...urls) {
-        var index = 0;
-        var name = document.getElementsByClassName("post__title")[0].getElementsByTagName("span")[0].textContent;
-        totalImage = urls.length;
-        urls.forEach(function (url) {
-            forceDownload(url, name + "_" + index + "." + url.split(".")[url.split(".").length - 1], true);
-            index++;
+    function createUiTask(mode, items, onResult) {
+        return createDownloadTask(mode, {
+            retainResults: mode === "zip",
+            onResult: onResult,
+            onRetry: function (item, attempt, maximumAttempts) {
+                if (!activeTask || activeTask.cancelled) {
+                    return;
+                }
+                setStatus(
+                    "正在重试：第 " + (item.index + 1) + " 张（第 " +
+                    attempt + "/" + maximumAttempts + " 次）",
+                    "working"
+                );
+            },
+            onProgress: function (completed, total) {
+                if (!activeTask || activeTask.cancelled) {
+                    return;
+                }
+                var percent = total === 0 ? 0 : Math.floor((completed / total) * 100);
+                setStatus("下载中：" + completed + "/" + total + "（" + percent + "%）", "working");
+            },
         });
-        return undefined;
     }
 
-    function forceDownload(url, fileName, zipFlag) {
-        forceDownloadWithRetry(url, fileName, zipFlag, 0);
+    function triggerBlobDownload(blob, fileName) {
+        var objectUrl = URL.createObjectURL(blob);
+        var tag = document.createElement("a");
+        tag.href = objectUrl;
+        tag.download = fileName;
+        document.body.appendChild(tag);
+        tag.click();
+        document.body.removeChild(tag);
+        setTimeout(function () {
+            URL.revokeObjectURL(objectUrl);
+        }, 0);
     }
 
-    function forceDownloadWithRetry(url, fileName, zipFlag, count) {
-        if (dlList.includes(fileName)) {
+    async function runZipDownload() {
+        if (activeTask) {
             return;
         }
-        GM_xmlhttpRequest({
-            method: "GET",
-            url: url,
-            binary: true,
-            responseType: "blob",
-            onload: function (response) {
-                console.log("[Downloader.js] Downloaded " + fileName);
-                if (response.response.size / 1024 < 0) {
-                    console.error("[Downloader.js] Failed downloading file " + fileName);
-                    count++;
-                    if (count >= maxDownloadAttempts) {
-                        console.error("[Downloader.js] Giving up " + fileName + " after " + count + " attempts");
-                        return;
-                    }
-                    console.log("[Downloader.js] " + fileName + " retry count: " + count);
-                    forceDownloadWithRetry(url, fileName, zipFlag, count);
-                    return;
-                }
-                dlList.push(fileName);
-                var urlCreator = window.URL || window.webkitURL;
-                var imageUrl = urlCreator.createObjectURL(response.response);
-                if (!zipFlag) {
-                    var tag = document.createElement('a');
-                    tag.href = imageUrl;
-                    tag.download = fileName;
-                    document.body.appendChild(tag);
-                    tag.click();
-                    document.body.removeChild(tag);
-                    return;
-                }
-                addFile(fileName, response.response);
-                if (dlList.length === totalImage) {
-                    console.info("[Downloader.js] Preparing zip file...");
-                    zip.generateAsync({ type: 'blob' }).then(function (blob) {
-                        var imageUrl = urlCreator.createObjectURL(blob);
-                        var tag = document.createElement('a');
-                        tag.href = imageUrl;
-                        tag.download = "[" + generateAuthorName() + "] " + document.getElementsByClassName("post__title")[0].getElementsByTagName("span")[0].textContent + ".zip";
-                        document.body.appendChild(tag);
-                        tag.click();
-                        document.body.removeChild(tag);
-                    });
-                }
-            },
-            onprogress: function (e) {
-                if (e.callengthComputable) {
-                    var ratio = Math.floor((e.loaded / e.total) * 100) + '%';
-                    console.log("[Downloader.js] " + fileName + " > " + ratio);
-                    return;
-                }
-                console.log("[Downloader.js] " + fileName + " downloaded " + (e.loaded / 1024).toFixed(3) + "kB (No total length found)");
-            },
-            onerror: function (e) {
-                console.error("[Downloader.js] Failed downloading file " + fileName);
-                count++;
-                if (count >= maxDownloadAttempts) {
-                    console.error("[Downloader.js] Giving up " + fileName + " after " + count + " attempts");
-                    return;
-                }
-                console.log("[Downloader.js] " + fileName + " retry count: " + count);
-                forceDownloadWithRetry(url, fileName, zipFlag, count);
-            },
-        });
+
+        var task;
+        try {
+            var metadata = getPageMetadata();
+            var items = createItems(getImageEntries(), metadata.title);
+            if (items.length === 0) {
+                throw new Error("当前帖子没有可下载的图片");
+            }
+
+            setControlsDisabled(true);
+            setStatus("准备下载：共 " + items.length + " 张", "working");
+            task = createUiTask("zip", items);
+            activeTask = task;
+            var results = await runDownloadQueue(items, task, GM_xmlhttpRequest);
+
+            var taskZip = new JSZip();
+            results.forEach(function (result) {
+                taskZip.file(result.item.fileName, result.blob);
+            });
+            var zipBlob = await taskZip.generateAsync({
+                type: "blob",
+                compression: "STORE",
+                streamFiles: true,
+            }, function (zipMetadata) {
+                setStatus(
+                    "正在生成 ZIP：" + Math.floor(zipMetadata.percent) + "%",
+                    "working"
+                );
+            });
+
+            triggerBlobDownload(zipBlob, "[" + metadata.author + "] " + metadata.title + ".zip");
+            setStatus("下载完成：" + items.length + " 张", "success");
+        } catch (error) {
+            var failedItem = task && task.failure && task.failure.item;
+            var reason = task && task.failure
+                ? task.failure.reason
+                : (error && error.message ? error.message : String(error));
+            var prefix = failedItem
+                ? "第 " + (failedItem.index + 1) + " 张图片不完整"
+                : "下载失败";
+            setStatus(prefix + "：" + reason + "，任务已取消，请重新点击下载", "error");
+            console.error("[Downloader.js] ZIP task failed:", error);
+        } finally {
+            activeTask = null;
+            setControlsDisabled(false);
+        }
     }
 
-    function generateAuthorName() {
-        var str = document.getElementsByClassName("post__user-name")[0].textContent;
-        return str.replace(/\s+/g, "").replace(/[\r\n]/g, "");
+    async function runIndividualDownloads() {
+        if (activeTask) {
+            return;
+        }
+
+        try {
+            var metadata = getPageMetadata();
+            var items = createItems(getImageEntries(), metadata.title);
+            if (items.length === 0) {
+                throw new Error("当前帖子没有可下载的图片");
+            }
+
+            setControlsDisabled(true);
+            setStatus("准备下载：共 " + items.length + " 张", "working");
+            var task = createUiTask("individual", items, function (result) {
+                triggerBlobDownload(result.blob, result.item.fileName);
+            });
+            activeTask = task;
+            await runDownloadQueue(items, task, GM_xmlhttpRequest);
+
+            if (task.failures.length > 0) {
+                setStatus(
+                    "下载完成：" + (items.length - task.failures.length) +
+                    " 张成功，" + task.failures.length + " 张失败，请重新点击下载",
+                    "error"
+                );
+            } else {
+                setStatus("下载完成：" + items.length + " 张", "success");
+            }
+        } catch (error) {
+            setStatus(
+                "下载失败：" + (error && error.message ? error.message : String(error)),
+                "error"
+            );
+            console.error("[Downloader.js] Download task failed:", error);
+        } finally {
+            activeTask = null;
+            setControlsDisabled(false);
+        }
     }
 
     function getFileThumbs() {
@@ -503,27 +592,23 @@
         return list;
     }
 
-    function getImageLinks() {
-        var thumbnail_list = getFileThumbs();
-        var imgs = [];
-        for (let index = 0; index < thumbnail_list.length; index++) {
-            if (index === 0 && !document.getElementById("needFirstImageCheckbox").checked) {
-                continue;
-            }
-            imgs.push(thumbnail_list[index]["href"]);
-        }
-        return imgs;
-    }
-
     function modifiedNames() {
         var thumbnail_list = getFileThumbs();
-        var name = document.getElementsByClassName("post__title")[0].getElementsByTagName("span")[0].textContent;
-        for (let index = 0; index < thumbnail_list.length; index++) {
-            if (index === 0 && !document.getElementById("needFirstImageCheckbox").checked) {
+        var titleElement = document.querySelector(".post__title span");
+        if (!titleElement) {
+            setStatus("无法修改文件名：找不到帖子标题", "error");
+            return;
+        }
+        var name = sanitizeFileName(titleElement.textContent);
+        for (var index = 0; index < thumbnail_list.length; index++) {
+            if (index === 0 && !checkbox.checked) {
                 continue;
             }
             var url = thumbnail_list[index]["href"];
-            thumbnail_list[index]["download"] = name + "_" + index + "." + url.split(".")[url.split(".").length - 1];
+            thumbnail_list[index]["download"] = sanitizeFileName(
+                name + "_" + index + "." + getExtension(url)
+            );
         }
+        setStatus("文件名已更新", "success");
     }
 })();

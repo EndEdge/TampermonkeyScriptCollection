@@ -18,6 +18,31 @@ async function expectValidity(name, bytes, expected) {
 }
 
 async function main() {
+    assert.equal(downloader.sanitizeFileName('a<b>:"c"/d\\e|f?g* '), "a_b___c__d_e_f_g_");
+    assert.equal(
+        downloader.getExtension("https://example.invalid/file.jpeg?token=value.png"),
+        "jpeg"
+    );
+    console.log("PASS filename and extension helpers");
+
+    var httpFailure = await downloader.validateImageResponse({
+        status: 503,
+        response: new Blob([Uint8Array.from([0x01])]),
+        responseHeaders: "",
+    });
+    assert.equal(httpFailure.valid, false);
+    assert.equal(httpFailure.reason, "HTTP 503");
+    console.log("PASS HTTP error response");
+
+    var emptyFailure = await downloader.validateImageResponse({
+        status: 200,
+        response: new Blob([]),
+        responseHeaders: "",
+    });
+    assert.equal(emptyFailure.valid, false);
+    assert.equal(emptyFailure.reason, "empty response");
+    console.log("PASS empty response");
+
     await expectValidity("complete JPEG", [0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD9], true);
     await expectValidity("truncated JPEG", [0xFF, 0xD8, 0xFF, 0x00], false);
 
@@ -104,6 +129,28 @@ async function main() {
     assert.equal(queueResults.length, 12);
     assert.equal(maximumActiveRequests, 4);
     console.log("PASS queue limits concurrency to four");
+
+    var deliveredFiles = 0;
+    var streamingTask = downloader.createDownloadTask("individual", {
+        retainResults: false,
+        onResult: function () {
+            deliveredFiles++;
+        },
+    });
+    var streamingResults = await downloader.runDownloadQueue(
+        queueItems.slice(0, 3),
+        streamingTask,
+        function (options) {
+            var handle = { abort: function () {} };
+            setImmediate(function () {
+                options.onload(response([0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD9]));
+            });
+            return handle;
+        }
+    );
+    assert.equal(deliveredFiles, 3);
+    assert.equal(streamingResults.length, 0);
+    console.log("PASS individual mode releases validated results immediately");
 
     var abortedRequests = 0;
     var zipTask = downloader.createDownloadTask("zip");
