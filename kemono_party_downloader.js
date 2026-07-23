@@ -498,12 +498,26 @@
         return results.filter(Boolean);
     }
 
+    function extractPublishedDate(text) {
+        var match = String(text || "").match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+        return match ? match[1] + match[2] + match[3] : "";
+    }
+
+    function createZipFileName(metadata) {
+        var dateSuffix = metadata.publishedDate
+            ? " [" + metadata.publishedDate + "]"
+            : "";
+        return "[" + metadata.author + "] " + metadata.title + dateSuffix + ".zip";
+    }
+
     if (typeof module !== "undefined" && module.exports) {
         module.exports = {
             cancelTask: cancelTask,
             buildStoredZip: buildStoredZip,
             crc32Blob: crc32Blob,
             createDownloadTask: createDownloadTask,
+            createZipFileName: createZipFileName,
+            extractPublishedDate: extractPublishedDate,
             getExtension: getExtension,
             parseResponseHeaders: parseResponseHeaders,
             requestImage: requestImage,
@@ -606,12 +620,16 @@
     function getPageMetadata() {
         var titleElement = document.querySelector(".post__title span");
         var authorElement = document.getElementsByClassName("post__user-name")[0];
+        var publishedElement = document.querySelector(".post__published");
         if (!titleElement || !authorElement) {
             throw new Error("找不到帖子标题或作者信息");
         }
         return {
             title: sanitizeFileName(titleElement.textContent),
             author: sanitizeFileName(authorElement.textContent.replace(/\s+/g, "")),
+            publishedDate: extractPublishedDate(
+                publishedElement ? publishedElement.textContent : ""
+            ),
         };
     }
 
@@ -713,7 +731,7 @@
                 );
             });
 
-            triggerBlobDownload(zipBlob, "[" + metadata.author + "] " + metadata.title + ".zip");
+            triggerBlobDownload(zipBlob, createZipFileName(metadata));
             setStatus("下载完成：" + items.length + " 张", "success");
         } catch (error) {
             var failedItem = task && task.failure && task.failure.item;

@@ -70,6 +70,30 @@ async function main() {
     );
     console.log("PASS filename and extension helpers");
 
+    assert.equal(
+        downloader.extractPublishedDate("Published: 2026-07-17 22:30:16"),
+        "20260717"
+    );
+    assert.equal(downloader.extractPublishedDate("Published: unknown"), "");
+    assert.equal(downloader.extractPublishedDate(), "");
+    assert.equal(
+        downloader.createZipFileName({
+            author: "Author",
+            title: "Title",
+            publishedDate: "20260717",
+        }),
+        "[Author] Title [20260717].zip"
+    );
+    assert.equal(
+        downloader.createZipFileName({
+            author: "Author",
+            title: "Title",
+            publishedDate: "",
+        }),
+        "[Author] Title.zip"
+    );
+    console.log("PASS Published date ZIP filename");
+
     var httpFailure = await downloader.validateImageResponse({
         status: 503,
         response: new Blob([Uint8Array.from([0x01])]),
