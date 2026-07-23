@@ -2,7 +2,7 @@
 // @name         kemono.party图片下载器
 // @name:en      kemono.party Downloader
 // @namespace    http://tampermonkey.net/
-// @version      1.0.5
+// @version      1.1.0
 // @description  Download kemono.party Images.
 // @description:en  Download kemono.party Images.
 // @author       endedge
@@ -14,9 +14,7 @@
 // @connect      file.pawchive.st
 // @connect      file.pawchive.pw
 // @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.2.0/jszip.min.js
+// @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
 // ==/UserScript==
 
 (function () {
@@ -24,7 +22,150 @@
     var zip;
     var totalImage = -1;
     var maxDownloadAttempts = 3;
+    var maxConcurrentDownloads = 4;
+    var invalidFileNameCharacters = /[<>:"/\\|?*\u0000-\u001F]/g;
     var addFile = (name, content) => zip.file(name, content);
+
+    function sanitizeFileName(value) {
+        var sanitized = String(value)
+            .replace(invalidFileNameCharacters, "_")
+            .replace(/[. ]+$/g, "")
+            .trim();
+        return sanitized || "download";
+    }
+
+    function getExtension(url) {
+        var baseUrl = typeof window !== "undefined" ? window.location.href : "https://example.invalid/";
+        var pathname = new URL(url, baseUrl).pathname;
+        var match = pathname.match(/\.([a-z0-9]{1,10})$/i);
+        return match ? match[1].toLowerCase() : "bin";
+    }
+
+    function parseResponseHeaders(rawHeaders) {
+        var headers = {};
+        String(rawHeaders || "").split(/\r?\n/).forEach(function (line) {
+            var separator = line.indexOf(":");
+            if (separator <= 0) {
+                return;
+            }
+            var name = line.slice(0, separator).trim().toLowerCase();
+            var value = line.slice(separator + 1).trim();
+            headers[name] = value;
+        });
+        return headers;
+    }
+
+    function readBlobBytes(blob, start, end) {
+        return blob.slice(start, end).arrayBuffer().then(function (buffer) {
+            return new Uint8Array(buffer);
+        });
+    }
+
+    function bytesEqual(bytes, offset, expected) {
+        if (offset < 0 || offset + expected.length > bytes.length) {
+            return false;
+        }
+        for (var index = 0; index < expected.length; index++) {
+            if (bytes[offset + index] !== expected[index]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function asciiEquals(bytes, offset, value) {
+        for (var index = 0; index < value.length; index++) {
+            if (offset + index >= bytes.length || bytes[offset + index] !== value.charCodeAt(index)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function hasJpegEndMarker(bytes) {
+        for (var index = bytes.length - 2; index >= 0; index--) {
+            if (bytes[index] === 0xFF && bytes[index + 1] === 0xD9) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function readUint32LittleEndian(bytes, offset) {
+        return (
+            bytes[offset] +
+            bytes[offset + 1] * 0x100 +
+            bytes[offset + 2] * 0x10000 +
+            bytes[offset + 3] * 0x1000000
+        );
+    }
+
+    async function validateImageResponse(response) {
+        var status = Number(response && response.status);
+        if (status < 200 || status >= 300) {
+            return { valid: false, reason: "HTTP " + (status || "error") };
+        }
+
+        var blob = response && response.response;
+        if (!(blob instanceof Blob) || blob.size === 0) {
+            return { valid: false, reason: "empty response" };
+        }
+
+        var headers = parseResponseHeaders(response.responseHeaders);
+        var contentLength = Number(headers["content-length"]);
+        var contentEncoding = (headers["content-encoding"] || "identity").toLowerCase();
+        if (
+            Number.isSafeInteger(contentLength) &&
+            contentLength > 0 &&
+            contentEncoding === "identity" &&
+            contentLength !== blob.size
+        ) {
+            return { valid: false, reason: "Content-Length mismatch" };
+        }
+
+        var head = await readBlobBytes(blob, 0, Math.min(16, blob.size));
+        var tail = await readBlobBytes(blob, Math.max(0, blob.size - 16), blob.size);
+
+        if (bytesEqual(head, 0, [0xFF, 0xD8, 0xFF])) {
+            return hasJpegEndMarker(tail)
+                ? { valid: true, reason: "" }
+                : { valid: false, reason: "JPEG end marker missing" };
+        }
+
+        if (bytesEqual(head, 0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) {
+            return bytesEqual(tail, tail.length - 12, [
+                0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+                0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ])
+                ? { valid: true, reason: "" }
+                : { valid: false, reason: "PNG IEND missing" };
+        }
+
+        if (asciiEquals(head, 0, "GIF87a") || asciiEquals(head, 0, "GIF89a")) {
+            return tail[tail.length - 1] === 0x3B
+                ? { valid: true, reason: "" }
+                : { valid: false, reason: "GIF trailer missing" };
+        }
+
+        if (asciiEquals(head, 0, "RIFF") && asciiEquals(head, 8, "WEBP")) {
+            var declaredSize = readUint32LittleEndian(head, 4) + 8;
+            return declaredSize === blob.size
+                ? { valid: true, reason: "" }
+                : { valid: false, reason: "WebP size mismatch" };
+        }
+
+        return { valid: true, reason: "" };
+    }
+
+    if (typeof module !== "undefined" && module.exports) {
+        module.exports = {
+            getExtension: getExtension,
+            parseResponseHeaders: parseResponseHeaders,
+            sanitizeFileName: sanitizeFileName,
+            validateImageResponse: validateImageResponse,
+        };
+        return;
+    }
 
     var checkbox = document.createElement('input');
     checkbox.type = "checkbox";
