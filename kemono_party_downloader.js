@@ -516,6 +516,8 @@
             buildStoredZip: buildStoredZip,
             crc32Blob: crc32Blob,
             createDownloadTask: createDownloadTask,
+            createImageFileName: createImageFileName,
+            createItems: createItems,
             createZipFileName: createZipFileName,
             extractPublishedDate: extractPublishedDate,
             getExtension: getExtension,
@@ -648,12 +650,30 @@
         return entries;
     }
 
-    function createItems(entries, title) {
-        return entries.map(function (entry) {
+    function createImageFileName(metadata, sequenceNumber, total, url) {
+        var parts = [metadata.author, metadata.title];
+        if (metadata.publishedDate) {
+            parts.push(metadata.publishedDate);
+        }
+        if (total > 1) {
+            parts.push(
+                String(sequenceNumber).padStart(String(total).length, "0")
+            );
+        }
+        return sanitizeFileName(parts.join("_") + "." + getExtension(url));
+    }
+
+    function createItems(entries, metadata) {
+        return entries.map(function (entry, position) {
             return {
                 index: entry.index,
                 url: entry.url,
-                fileName: sanitizeFileName(title + "_" + entry.index + "." + getExtension(entry.url)),
+                fileName: createImageFileName(
+                    metadata,
+                    position + 1,
+                    entries.length,
+                    entry.url
+                ),
             };
         });
     }
@@ -703,7 +723,7 @@
         var task;
         try {
             var metadata = getPageMetadata();
-            var items = createItems(getImageEntries(), metadata.title);
+            var items = createItems(getImageEntries(), metadata);
             if (items.length === 0) {
                 throw new Error("当前帖子没有可下载的图片");
             }
@@ -756,7 +776,7 @@
 
         try {
             var metadata = getPageMetadata();
-            var items = createItems(getImageEntries(), metadata.title);
+            var items = createItems(getImageEntries(), metadata);
             if (items.length === 0) {
                 throw new Error("当前帖子没有可下载的图片");
             }
@@ -799,22 +819,20 @@
     }
 
     function modifiedNames() {
-        var thumbnail_list = getFileThumbs();
-        var titleElement = document.querySelector(".post__title span");
-        if (!titleElement) {
-            setStatus("无法修改文件名：找不到帖子标题", "error");
-            return;
-        }
-        var name = sanitizeFileName(titleElement.textContent);
-        for (var index = 0; index < thumbnail_list.length; index++) {
-            if (index === 0 && !checkbox.checked) {
-                continue;
-            }
-            var url = thumbnail_list[index]["href"];
-            thumbnail_list[index]["download"] = sanitizeFileName(
-                name + "_" + index + "." + getExtension(url)
+        try {
+            var metadata = getPageMetadata();
+            var thumbnailList = getFileThumbs();
+            var items = createItems(getImageEntries(), metadata);
+            items.forEach(function (item) {
+                thumbnailList[item.index].download = item.fileName;
+            });
+            setStatus("文件名已更新", "success");
+        } catch (error) {
+            setStatus(
+                "无法修改文件名：" +
+                (error && error.message ? error.message : String(error)),
+                "error"
             );
         }
-        setStatus("文件名已更新", "success");
     }
 })();
