@@ -7,7 +7,7 @@
 // @description:ja ワンクリックで動画・画像を保存する。
 // @description:zh-cn 一键保存视频/图片
 // @description:zh-tw 一鍵保存視頻/圖片
-// @version     1.30
+// @version     1.31
 // @author      AMANE & EndEdge
 // @namespace   none
 // @match       https://x.com/*
@@ -25,13 +25,12 @@
 const filename = '{user-name}_@{user-id}_twitter_{status-id}';
 
 const TMD = (function () {
-  let lang, host, history, show_sensitive, is_tweetdeck;
+  let lang, host, history, show_sensitive;
   return {
     init: async function () {
       GM_registerMenuCommand((this.language[navigator.language] || this.language.en).settings, this.settings);
       lang = this.language[document.querySelector('html').lang] || this.language.en;
       host = location.hostname;
-      is_tweetdeck = host.indexOf('tweetdeck') >= 0;
       history = this.storage_obsolete();
       if (history.length) {
         this.storage(history);
@@ -49,8 +48,7 @@ const TMD = (function () {
       if (listitems) this.addButtonToMedia(listitems);
     },
     addButtonTo: function (article) {
-      if (article.dataset.detected) return;
-      article.dataset.detected = 'true';
+      if (article.querySelector('.tmd-action')) return;
       let media_selector = [
         'a[href*="/photo/1"]',
         'div[data-testid="tweetPhoto"]', // 新版图片选择器
@@ -65,51 +63,45 @@ const TMD = (function () {
         'div[aria-labelledby]>div:first-child>div[role="button"][tabindex="0"]' //for audio (experimental)
       ];
       let media = article.querySelector(media_selector.join(','));
-      if (media) {
-        let status_id = article.querySelector('a[href*="/status/"]').href.split('/status/').pop().split('/').shift();
-        let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
-        let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')).pop().parentNode;
-        let btn_down = btn_share.cloneNode(true);
-        if (is_tweetdeck) {
-          btn_down.firstElementChild.innerHTML = '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg>';
-          btn_down.firstElementChild.removeAttribute('rel');
-          btn_down.classList.replace("pull-left", "pull-right");
-        } else {
-          btn_down.querySelector('svg').innerHTML = this.svg;
-          btn_down.querySelectorAll('[disabled]').forEach(el => el.removeAttribute('disabled'));
-          btn_down.querySelectorAll('[aria-disabled="true"]').forEach(el => el.setAttribute('aria-disabled', 'false'));
-          btn_down.querySelectorAll('.r-icoktb').forEach(el => {
-            el.classList.remove('r-icoktb');
-            el.classList.add('r-1loqt21');
-          });
-        }
-        let is_exist = history.indexOf(status_id) >= 0;
-        this.status(btn_down, 'tmd-down');
-        this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
-        btn_group.insertBefore(btn_down, btn_share.nextSibling);
-        btn_down.onclick = e => {
-          e.preventDefault();
-          e.stopPropagation();
-          this.click(btn_down, status_id, is_exist);
-        };
-        if (show_sensitive) {
-          let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
-          if (btn_show) btn_show.click();
-        }
+      let status_link = article.querySelector('a[href*="/status/"]');
+      let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
+      if (!media || !status_link || !btn_group) return;
+      let status_id = status_link.href.split('/status/').pop().split(/[/?#]/)[0];
+      // X can group bookmark and share together. Keep our action independent.
+      let btn_down = document.createElement('button');
+      btn_down.type = 'button';
+      btn_down.classList.add('tmd-down', 'tmd-action');
+      btn_down.setAttribute('aria-label', lang.download);
+      btn_down.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20">' + this.svg + '</svg>';
+      let is_exist = history.indexOf(status_id) >= 0;
+      this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+      if (btn_group.tagName === 'UL') {
+        let item = document.createElement('li');
+        item.className = 'tweet-action-item pull-right';
+        item.appendChild(btn_down);
+        btn_group.appendChild(item);
+      } else {
+        btn_group.appendChild(btn_down);
+      }
+      btn_down.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.click(btn_down, status_id, is_exist);
+      };
+      if (show_sensitive) {
+        let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
+        if (btn_show) btn_show.click();
       }
       let imgs = article.querySelectorAll('a[href*="/photo/"]');
       if (imgs.length > 1) {
-        let status_id = article.querySelector('a[href*="/status/"]').href.split('/status/').pop().split('/').shift();
-        let btn_group = article.querySelector('div[role="group"]:last-of-type');
-        let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div')).pop().parentNode;
         imgs.forEach(img => {
+          if (img.nextElementSibling?.classList.contains('tmd-img')) return;
           let index = img.href.split('/status/').pop().split('/').pop();
-          let is_exist = history.indexOf(status_id) >= 0;
           let btn_down = document.createElement('div');
           btn_down.innerHTML = '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg></div></div>';
           btn_down.classList.add('tmd-down', 'tmd-img');
           this.status(btn_down, 'download');
-          img.parentNode.appendChild(btn_down);
+          img.after(btn_down);
           btn_down.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
@@ -574,9 +566,9 @@ let tweet_result = tweet_detail.data.tweetResult.result;
     },
     css: `
 .tmd-down {margin-left: 12px; order: 99;}
-.tmd-down:hover > div > div > div > div {color: rgba(29, 161, 242, 1.0);}
-.tmd-down:hover > div > div > div > div > div {background-color: rgba(29, 161, 242, 0.1);}
-.tmd-down:active > div > div > div > div > div {background-color: rgba(29, 161, 242, 0.2);}
+button.tmd-action {display: flex; align-self: center; flex: none; padding: 7px; margin: -7px 0 -7px 6px; border: 0; border-radius: 50%; background: transparent; color: #808890; cursor: pointer;}
+button.tmd-action:hover {background-color: rgba(29, 161, 242, 0.1);}
+button.tmd-action:active {background-color: rgba(29, 161, 242, 0.2);}
 .tmd-down:hover svg {color: rgba(29, 161, 242, 1.0);}
 .tmd-down:hover div:first-child:not(:last-child) {background-color: rgba(29, 161, 242, 0.1);}
 .tmd-down:active div:first-child:not(:last-child) {background-color: rgba(29, 161, 242, 0.2);}
