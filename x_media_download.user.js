@@ -7,7 +7,7 @@
 // @description:ja ワンクリックで動画・画像を保存する。
 // @description:zh-cn 一键保存视频/图片
 // @description:zh-tw 一鍵保存視頻/圖片
-// @version     1.31
+// @version     1.33
 // @author      AMANE & EndEdge
 // @namespace   none
 // @match       https://x.com/*
@@ -38,17 +38,34 @@ const TMD = (function () {
       } else history = await this.storage();
       show_sensitive = GM_getValue('show_sensitive', false);
       document.head.insertAdjacentHTML('beforeend', '<style>' + this.css + (show_sensitive ? this.css_ss : '') + '</style>');
-      let observer = new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(node => this.detect(node))));
-      observer.observe(document.body, {childList: true, subtree: true});
+      const observer = new MutationObserver(records => this.detect(records));
+      observer.observe(document.body, {
+        childList: true, subtree: true, attributeFilter: ['href', 'role', 'data-testid']
+      });
+      this.detect([{target: document.body, addedNodes: [document.body]}]);
     },
-    detect: function(node) {
-      let article = node.tagName == 'ARTICLE' && node || node.tagName == 'DIV' && (node.querySelector('article') || node.closest('article'));
-      if (article) this.addButtonTo(article);
-      let listitems = node.tagName == 'LI' && node.getAttribute('role') == 'listitem' && [node] || node.tagName == 'DIV' && node.querySelectorAll('li[role="listitem"]');
-      if (listitems) this.addButtonToMedia(listitems);
+    detect: function(records) {
+      const cards = new Set();
+      const selector = 'article, li[role="listitem"]';
+      for (const {target, addedNodes} of records) {
+        // A partial render can change an existing card without adding a new article.
+        const parent = target.closest('article');
+        if (parent) cards.add(parent);
+        const item = target.closest('li[role="listitem"]');
+        if (item) cards.add(item);
+        for (const node of addedNodes) {
+          if (node.nodeType !== 1 || !node.isConnected || node.matches('.tmd-down')) continue;
+          if (node.matches(selector)) cards.add(node);
+          node.querySelectorAll(selector).forEach(card => cards.add(card));
+        }
+      }
+      for (const card of cards) {
+        if (!card.isConnected) continue;
+        if (card.tagName === 'ARTICLE') this.addButtonTo(card);
+        else this.addButtonToMedia([card]);
+      }
     },
     addButtonTo: function (article) {
-      if (article.querySelector('.tmd-action')) return;
       let media_selector = [
         'a[href*="/photo/1"]',
         'div[data-testid="tweetPhoto"]', // 新版图片选择器
@@ -64,16 +81,36 @@ const TMD = (function () {
       ];
       let media = article.querySelector(media_selector.join(','));
       let status_link = article.querySelector('a[href*="/status/"]');
-      let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
-      if (!media || !status_link || !btn_group) return;
-      let status_id = status_link.href.split('/status/').pop().split(/[/?#]/)[0];
+      const groups = Array.from(article.querySelectorAll('[role="group"], ul.tweet-actions, ul.tweet-detail-actions'))
+        .filter(group => group.closest('article') === article);
+      const btn_group = groups.find(group => group.querySelector('[data-engagement-action="share"], [data-testid="reply"]')) || groups.pop();
+      const current = Array.from(article.querySelectorAll('.tmd-action'))
+        .find(button => button.closest('article') === article);
+      const status_id = status_link?.href.match(/\/status\/(\d+)/)?.[1];
+      if (current && (current.dataset.statusId !== status_id || !btn_group?.contains(current) || !media)) {
+        if (current.parentElement.tagName === 'LI') current.parentElement.remove();
+        else current.remove();
+      }
+      if (!media || !status_id || !btn_group) return;
+      const is_exist = history.includes(status_id);
+      const action = current?.isConnected ? current : this.addAction(article, btn_group, status_id, is_exist);
+      // Copy only styling, never the share menu's ID, event attributes or siblings.
+      const share = btn_group.querySelector('button[data-engagement-action="share"]');
+      const pill = share?.querySelector(':scope > .x-engagement-pill');
+      if (pill && share.classList.contains('x-engagement-button')) {
+        action.classList.add(...share.classList);
+        action.firstElementChild.className = pill.className;
+      }
+      this.addImageButtons(article, status_id, is_exist);
+    },
+    addAction: function(article, btn_group, status_id, is_exist) {
       // X can group bookmark and share together. Keep our action independent.
       let btn_down = document.createElement('button');
       btn_down.type = 'button';
+      btn_down.dataset.statusId = status_id;
       btn_down.classList.add('tmd-down', 'tmd-action');
       btn_down.setAttribute('aria-label', lang.download);
-      btn_down.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20">' + this.svg + '</svg>';
-      let is_exist = history.indexOf(status_id) >= 0;
+      btn_down.innerHTML = '<span><svg aria-hidden="true" viewBox="0 0 24 24" display="flex" width="20" height="20">' + this.svg + '</svg></span>';
       this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
       if (btn_group.tagName === 'UL') {
         let item = document.createElement('li');
@@ -92,12 +129,22 @@ const TMD = (function () {
         let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
         if (btn_show) btn_show.click();
       }
-      let imgs = article.querySelectorAll('a[href*="/photo/"]');
+      return btn_down;
+    },
+    addImageButtons: function(article, status_id, is_exist) {
+      const imgs = Array.from(article.querySelectorAll('a[href*="/photo/"]'))
+        .filter(img => img.closest('article') === article);
+      article.querySelectorAll('.tmd-img').forEach(button => {
+        if (button.closest('article') !== article) return;
+        const img = button.previousElementSibling;
+        if (imgs.length < 2 || !imgs.includes(img) || button.dataset.photo !== status_id + ':' + img.href) button.remove();
+      });
       if (imgs.length > 1) {
         imgs.forEach(img => {
           if (img.nextElementSibling?.classList.contains('tmd-img')) return;
-          let index = img.href.split('/status/').pop().split('/').pop();
+          let index = img.pathname.split('/').pop();
           let btn_down = document.createElement('div');
+          btn_down.dataset.photo = status_id + ':' + img.href;
           btn_down.innerHTML = '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg></div></div>';
           btn_down.classList.add('tmd-down', 'tmd-img');
           this.status(btn_down, 'download');
@@ -565,11 +612,13 @@ let tweet_result = tweet_detail.data.tweetResult.result;
       'zh-Hant': {download: '下載', completed: '下載完成', settings: '設置', dialog: {title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', show_sensitive: '自動顯示敏感的内容', pattern: '文件名規則'}}
     },
     css: `
-.tmd-down {margin-left: 12px; order: 99;}
-button.tmd-action {display: flex; align-self: center; flex: none; padding: 7px; margin: -7px 0 -7px 6px; border: 0; border-radius: 50%; background: transparent; color: #808890; cursor: pointer;}
-button.tmd-action:hover {background-color: rgba(29, 161, 242, 0.1);}
-button.tmd-action:active {background-color: rgba(29, 161, 242, 0.2);}
-.tmd-down:hover svg {color: rgba(29, 161, 242, 1.0);}
+.tmd-down:not(.tmd-action) {margin-left: 12px; order: 99;}
+button.tmd-action {flex: none; align-self: center; margin: 0;}
+button.tmd-action:not(.x-engagement-button) {display: flex; padding: 8px; border: 0; border-radius: 50%; background: transparent; color: #999; cursor: pointer;}
+button.tmd-action:not(.x-engagement-button):hover {background-color: rgba(29, 161, 242, 0.1);}
+button.tmd-action:not(.x-engagement-button):active {background-color: rgba(29, 161, 242, 0.2);}
+.tmd-down:not(.x-engagement-button):hover svg {color: rgba(29, 161, 242, 1.0);}
+button.tmd-action g.download, button.tmd-action g.completed {transform-origin: 12px 12px; transform: scale(.9);}
 .tmd-down:hover div:first-child:not(:last-child) {background-color: rgba(29, 161, 242, 0.1);}
 .tmd-down:active div:first-child:not(:last-child) {background-color: rgba(29, 161, 242, 0.2);}
 .tmd-down.tmd-media {position: absolute; right: 0;}
